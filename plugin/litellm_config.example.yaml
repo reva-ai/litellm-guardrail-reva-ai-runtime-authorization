@@ -1,0 +1,62 @@
+# Minimal LiteLLM proxy config wiring in the Reva guardrail.
+#
+#   litellm --config litellm_config.example.yaml --port 4000
+#
+# Run it from this folder: LiteLLM imports the guardrail module
+# (reva_auth_hook.py) from the config file's directory. The model, the MCP
+# server and the agent are placeholders; the `guardrails:` block is the part
+# to copy.
+model_list:
+  - model_name: gpt-4o-mini
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+# An MCP server behind the proxy. The guardrail adds X-Transaction-Token,
+# X-REVA-TOKEN and traceparent to the request sent to it; nothing needs to be
+# listed here for that. Server names may not contain "-".
+mcp_servers:
+  ticketing_mcp:
+    url: "http://localhost:8001/mcp"
+    transport: "http"
+
+# An A2A agent behind the proxy. LiteLLM builds an agent's outbound headers
+# from the inbound request only: list the headers to pass on here, such as
+# "X-Transaction-Token" (the caller's own, not the one Reva returns). To read
+# the chat's thread id from the A2A message, set
+# REVA_SESSION_KEY=params.message.contextId in the proxy's environment.
+agent_list:
+  - agent_name: ticketing-agent
+    extra_headers: ["traceparent"]
+    agent_card_params:
+      name: ticketing-agent
+      description: Opens and tracks support tickets
+      url: http://localhost:8002
+      version: "1.0.0"
+      capabilities: {}
+      defaultInputModes: ["text"]
+      defaultOutputModes: ["text"]
+      skills: []
+
+# To forward the caller's x-* headers (an X-Transaction-Token it sent) on model
+# calls, set general_settings.forward_client_headers_to_llm_api: true, or list
+# model groups under litellm_settings.model_group_settings. See
+# plugin/README.md, "Passing headers on".
+#
+# Two registrations of the same class, and both are needed. LiteLLM checks the
+# registered `mode` against the dispatched event: model and A2A calls arrive as
+# pre_call, MCP tool calls as pre_mcp_call, so neither covers the other.
+guardrails:
+  - guardrail_name: reva-ai-runtime-authorization
+    litellm_params:
+      guardrail: reva_auth_hook.RevaAuthHook
+      mode: pre_call
+      default_on: true
+  - guardrail_name: reva-ai-runtime-authorization-mcp
+    litellm_params:
+      guardrail: reva_auth_hook.RevaAuthHook
+      mode: pre_mcp_call
+      default_on: true

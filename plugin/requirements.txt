@@ -1,0 +1,7 @@
+# Python 3.10-3.13 (built and tested on 3.13).
+# Pinned: the hook signatures, the MCP dispatches and the header plumbing the
+# guardrail relies on were verified on this version. fastapi and httpx, which
+# the guardrail imports, come with litellm[proxy].
+litellm[proxy]==1.88.0
+# Only for LiteLLM's A2A gateway (/a2a/{agent}), which does not start without it.
+a2a-sdk<1
