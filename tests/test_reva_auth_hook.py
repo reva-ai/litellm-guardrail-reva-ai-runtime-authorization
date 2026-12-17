@@ -10,6 +10,8 @@ canned RTG answers. Needs only plugin/requirements.txt.
 """
 import asyncio
 import base64
+import contextlib
+import io
 import json
 import os
 import sys
@@ -273,13 +275,188 @@ async def identity():
     print("\na nested hop")
     fresh()
     rtg = FakeRTG()
-    st, _ = await call(hook(rtg), llm({"X-Transaction-Token": "txn-prior", "traceparent": TP}))
-    check("passes the prior transaction token to RTG", rtg.evals[-1].headers["x-transaction-token"] == "txn-prior")
+    st, _ = await call(hook(rtg), llm({"Txn-Token": "txn-prior", "traceparent": TP}))
+    check("passes the prior transaction token to RTG", rtg.evals[-1].headers["txn-token"] == "txn-prior")
     check("and sends no subject or principal", "subject" not in rtg.a2a() and "principal" not in rtg.a2a())
     await call(hook(rtg), llm({"X-REVA-TOKEN": "Bearer txn-alias"}))
-    check("X-REVA-TOKEN is accepted too", rtg.evals[-1].headers["x-transaction-token"] == "txn-alias")
-    st, _ = await call(hook(rtg), llm({"X-Transaction-Token": "txn-prior"}, user="sk-litellm-key"))
+    check("X-REVA-TOKEN is accepted too", rtg.evals[-1].headers["txn-token"] == "txn-alias")
+    st, _ = await call(hook(rtg), llm({"Txn-Token": "txn-prior"}, user="sk-litellm-key"))
     check("and needs no user JWT", st == 200 and "authorization" not in rtg.evals[-1].headers)
+
+
+async def acting_agent():
+    """The agent acting for the user is named by the verified token only: the
+    outermost act.sub (REVA_ACTOR_CLAIM), else the OAuth client where
+    REVA_ACTOR_CLIENT_CLAIM is set. On a first call only. The user stays the
+    principal either way."""
+    print("\nthe agent acting for the user")
+    R._a2a_agent = lambda data: ("ticketing-agent", "https://agents.example.com")
+    R._mcp_server = lambda tool, server_id: Server()
+    R._mcp_session_headers = lambda: {}
+
+    def token(**extra):
+        # The example token: customer cust-1001, calling through an agent.
+        return jwt(**{"iss": "https://login.example.com", "sub": "cust-1001",
+                      "aud": "https://agent-api.example.com", "scope": "billing.read", **extra})
+
+    def who(a):
+        if a is None:
+            return ("no request", "no request")
+        s, p = a.get("subject"), a.get("principal")
+        return (f"{s['type']}:{s['id']}" if s else "none", f"{p['type']}:{p['id']}" if p else "none")
+
+    def agent_for_user(a, agent):
+        return who(a) == (f"Agent:{agent}", "User:cust-1001") and a["transmission"]["role"] == "agent"
+
+    def users_own(a):
+        return who(a) == ("User:cust-1001", "User:cust-1001") and a["transmission"]["role"] == "user"
+
+    async def first(user, **env):
+        """The block RTG received for a model call carrying this JWT."""
+        fresh()
+        rtg = FakeRTG()
+        st, _ = await call(hook(rtg, **env), llm(user=user))
+        return (rtg.a2a() if rtg.evals else None), st, rtg
+
+    a, st, rtg = await first(token())
+    check("a token without act: User subject, User principal, role user", a is not None and users_own(a), who(a))
+
+    a, st, rtg = await first(token(act={"sub": "billing-agent"}))
+    check("act.sub names the agent: subject Agent, principal User, role agent",
+          a is not None and agent_for_user(a, "billing-agent"), who(a))
+    check("  the user's JWT still goes to Reva as Authorization",
+          rtg.evals[-1].headers["authorization"] == f"Bearer {token(act={'sub': 'billing-agent'})}")
+    check("  the call is evaluated, not refused", st == 200 and len(rtg.evals) == 1)
+
+    fresh()
+    rtg = FakeRTG()
+    await call(hook(rtg), llm({"X-Reva-Session-Id": "chat-7", "traceparent": TP},
+                              user=token(act={"sub": "billing-agent"})))
+    check("  the thread id and the trace are sent as for the user",
+          rtg.a2a()["threadId"] == "chat-7" and rtg.evals[-1].headers["traceparent"] == TP)
+
+    a, _, _ = await first(token(act={"sub": "agent-b", "act": {"sub": "agent-a"}}))
+    check("nested act: the outermost act.sub is the subject", a is not None and agent_for_user(a, "agent-b"), who(a))
+
+    a, st, _ = await first(token(act="billing-agent"))
+    check("an act that is not an object names no agent, and the call is still evaluated",
+          a is not None and st == 200 and users_own(a), who(a))
+    a, _, _ = await first(token(act={"iss": "x"}))
+    check("an act without sub names no agent", a is not None and users_own(a), who(a))
+    a, _, _ = await first(token(act={"sub": ""}))
+    check("an act with an empty sub names no agent", a is not None and users_own(a), who(a))
+
+    # The OAuth client, only where configured.
+    a, _, _ = await first(token(azp="billing-app"))
+    check("azp is ignored while REVA_ACTOR_CLIENT_CLAIM is unset", a is not None and users_own(a), who(a))
+    a, _, _ = await first(token(azp="billing-app"), REVA_ACTOR_CLIENT_CLAIM="azp")
+    check("REVA_ACTOR_CLIENT_CLAIM=azp and no act: azp is the agent",
+          a is not None and agent_for_user(a, "billing-app"), who(a))
+    a, _, _ = await first(token(azp="cust-1001"), REVA_ACTOR_CLIENT_CLAIM="azp")
+    check("  when azp equals the user, nothing changes", a is not None and users_own(a), who(a))
+    a, _, _ = await first(token(azp="billing-app", act={"sub": "billing-agent"}), REVA_ACTOR_CLIENT_CLAIM="azp")
+    check("  act wins over the client", a is not None and agent_for_user(a, "billing-agent"), who(a))
+    a, _, _ = await first(token(), REVA_ACTOR_CLIENT_CLAIM="azp")
+    check("  a token with neither act nor azp is the user's own", a is not None and users_own(a), who(a))
+    a, _, _ = await first(token(client_id="billing-app"), REVA_ACTOR_CLIENT_CLAIM="client_id")
+    check("  the client claim is configurable", a is not None and agent_for_user(a, "billing-app"), who(a))
+
+    # REVA_ACTOR_CLAIM is configurable like REVA_JWT_USER_CLAIM.
+    a, _, _ = await first(token(agent={"id": "custom-agent"}, act={"sub": "ignored"}), REVA_ACTOR_CLAIM="agent.id")
+    check("REVA_ACTOR_CLAIM reads another claim, by dotted path",
+          a is not None and agent_for_user(a, "custom-agent"), who(a))
+    a, _, _ = await first(token(act={"sub": "billing-agent"}), REVA_ACTOR_CLAIM="agent.id")
+    check("  and then act.sub is not read", a is not None and users_own(a), who(a))
+
+    fresh()
+    rtg = FakeRTG()
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        await call(hook(rtg), llm(user=token(act={"sub": "billing-agent"})))
+    check("the first call by an agent is logged once, naming both",
+          stderr.getvalue().count("first call by agent billing-agent acting for cust-1001") == 1, stderr.getvalue())
+
+    # Every kind of call: a tool, a model and another agent.
+    agent_token = token(act={"sub": "billing-agent"})
+    fresh()
+    rtg = FakeRTG()
+    st, _ = await mcp_call(hook(rtg, "pre_mcp_call"), mcp_rest(user=agent_token))
+    a = rtg.a2a()
+    check("an agent's tool call: subject Agent, principal User, role agent",
+          st == 200 and a["action"] == {"name": "invokeTool"} and agent_for_user(a, "billing-agent"), who(a))
+    R._mcp_session_headers = lambda: {"authorization": f"Bearer {agent_token}"}
+    fresh()
+    rtg = FakeRTG()
+    await mcp_call(hook(rtg, "pre_mcp_call"))
+    R._mcp_session_headers = lambda: {}
+    check("  also on the streamable /mcp route", agent_for_user(rtg.a2a(), "billing-agent"), who(rtg.a2a()))
+    fresh()
+    rtg = FakeRTG()
+    await call(hook(rtg), llm(user=agent_token))
+    a = rtg.a2a()
+    check("an agent's model call: subject Agent, principal User, role agent",
+          a["action"] == {"name": "invokeModel"} and agent_for_user(a, "billing-agent"), who(a))
+    fresh()
+    rtg = FakeRTG()
+    await call(hook(rtg), a2a(user=agent_token), "asend_message")
+    a = rtg.a2a()
+    check("an agent's call to another agent: subject Agent, principal User, role agent",
+          a["action"] == {"name": "invokeAgent"} and agent_for_user(a, "billing-agent"), who(a))
+
+    # Only the token names the agent: nothing the caller writes in the request does.
+    forged = {"act": {"sub": "forged"}, "act.sub": "forged", "azp": "forged", "agent": {"id": "forged"}}
+    fresh()
+    rtg = FakeRTG()
+    await mcp_call(hook(rtg, "pre_mcp_call", REVA_ACTOR_CLIENT_CLAIM="azp", REVA_ACTOR_CLAIM="agent.id"),
+                   rest=request({"name": "open_ticket", "server_id": "srv-1", "arguments": forged, "_meta": forged},
+                                user=token()),
+                   tool={**mcp_tool(), "mcp_arguments": forged})
+    check("act in MCP arguments or _meta does not name an agent (/mcp-rest)",
+          len(rtg.evals) == 1 and users_own(rtg.a2a()), who(rtg.a2a()))
+    check("  the pairs are still sent as context, which is not the subject",
+          rtg.a2a().get("context", {}).get("act.sub") == "forged")
+    R._mcp_session_headers = lambda: {"authorization": f"Bearer {token()}"}
+    fresh()
+    rtg = FakeRTG()
+    await mcp_call(hook(rtg, "pre_mcp_call", REVA_ACTOR_CLIENT_CLAIM="azp", REVA_ACTOR_CLAIM="agent.id"),
+                   tool={**mcp_tool(), "mcp_arguments": forged, "_meta": forged,
+                         "proxy_server_request": {"headers": {}, "body": {
+                             "params": {"name": "t", "arguments": forged, "_meta": forged}}}})
+    R._mcp_session_headers = lambda: {}
+    check("act in MCP arguments or _meta does not name an agent (streamable /mcp)",
+          len(rtg.evals) == 1 and users_own(rtg.a2a()), who(rtg.a2a()))
+    fresh()
+    rtg = FakeRTG()
+    data = llm(user=token())
+    data["metadata"] = dict(forged)
+    data["proxy_server_request"]["body"].update({**forged, "metadata": dict(forged)})
+    await call(hook(rtg, REVA_LLM_METADATA_KEYS="act,act.sub,azp,agent", REVA_ACTOR_CLIENT_CLAIM="azp"), data)
+    check("act in a model call's metadata or body does not name an agent",
+          len(rtg.evals) == 1 and users_own(rtg.a2a()), who(rtg.a2a()))
+    fresh()
+    rtg = FakeRTG()
+    body = a2a_body([{"kind": "text", "text": "hi", "metadata": forged}], message={"metadata": forged},
+                    params={"metadata": forged}, headers={"Authorization": f"Bearer {token()}"})
+    body = {**body, **forged}
+    await call(hook(rtg, REVA_ACTOR_CLIENT_CLAIM="azp"), body, "asend_message")
+    check("act in A2A metadata or the message does not name an agent",
+          len(rtg.evals) == 1 and users_own(rtg.a2a()), who(rtg.a2a()))
+    fresh()
+    rtg = FakeRTG()
+    st, d = await call(hook(rtg), request({"model": "m", "messages": [{"role": "user", "content": "x"}], **forged},
+                                          user=None))
+    check("a request that carries act in its body but no JWT is still a 401, and RTG is not asked",
+          st == 401 and not rtg.evals)
+
+    # A later hop: Reva takes subject and principal from the transaction token.
+    fresh()
+    rtg = FakeRTG()
+    await call(hook(rtg, REVA_ACTOR_CLIENT_CLAIM="azp"),
+               llm({"Txn-Token": "txn-prior", "traceparent": TP}, user=token(act={"sub": "billing-agent"}, azp="billing-app")))
+    a = rtg.a2a()
+    check("a later hop sends no subject or principal, even when its JWT has act",
+          "subject" not in a and "principal" not in a and a["transmission"]["role"] == "agent", who(a))
+    check("  and passes the prior transaction token to RTG", rtg.evals[-1].headers["txn-token"] == "txn-prior")
 
 
 async def decisions():
@@ -294,6 +471,42 @@ async def decisions():
     check("REVA_DENY_STATUS and REVA_DENY_MESSAGE shape the refusal", st == 451 and d["message"] == "No")
     st, d = await call(hook(FakeRTG((200, {"decision": False, "reason": "top-level reason"}))), llm())
     check("a 200 with decision:false is a deny too", st == 403 and d["reason"] == "top-level reason")
+    ask = {
+        "decision": False,
+        "context": {
+            "obligations": [{
+                "id": "urn:reva:obligation:approval",
+                "approvable": True,
+                "ask_details": "manager must approve",
+                "hitl": {
+                    "approval_token": "compact.approval.token",
+                    "token_id": "jti-1",
+                    "expires_at": "2026-12-07T00:00:00Z",
+                },
+            }]
+        },
+    }
+    st, d = await call(hook(FakeRTG((200, ask))), llm())
+    check("a wait-mode ask surfaces the approval token",
+          st == 403 and d.get("approval_required") is True
+          and d.get("approval_token") == "compact.approval.token"
+          and d.get("token_id") == "jti-1"
+          and d.get("ask_reason") == "manager must approve"
+          and d.get("action") == "invokeModel")
+    try:
+        await hook(FakeRTG((200, ask))).async_pre_call_hook(
+            user_api_key_dict=None, cache=None, data=llm(), call_type="acompletion")
+        hdrs = None
+    except HTTPException as e:
+        hdrs = e.headers or {}
+    check("a wait-mode ask sets X-Reva-Approval-Message",
+          hdrs is not None
+          and hdrs.get("X-Reva-Approval-Token") == "compact.approval.token"
+          and hdrs.get("X-Reva-Approval-Message") == "manager must approve")
+    rtg = FakeRTG()
+    st, _ = await call(hook(rtg), llm({"X-Reva-Approval-Token": "compact.approval.token"}))
+    check("an inbound approval token is forwarded to RTG",
+          st == 200 and rtg.evals[-1].headers.get("x-reva-approval-token") == "compact.approval.token")
     st, _ = await call(hook(FakeRTG(DENY), REVA_MONITOR_MODE="true"), llm())
     check("monitor mode lets a deny through", st == 200)
     st, _ = await call(hook(FakeRTG(DENY), REVA_FAIL_OPEN="true"), llm())
@@ -361,7 +574,7 @@ async def routes():
           block["resource"] == {"type": "Tool", "id": "open_ticket", "endpoint": "https://mcp.example.com:8443"})
     check("the arguments are the prompt", rtg.body()["content"] == "title=outage")
     check("the MCP server receives the minted token and the traceparent",
-          out["extra_headers"] == {"traceparent": TP, "X-Transaction-Token": "txn-minted", "X-REVA-TOKEN": "txn-minted"})
+          out["extra_headers"] == {"traceparent": TP, "Txn-Token": "txn-minted", "X-REVA-TOKEN": "txn-minted"})
     st, out = await mcp_call(hook(rtg, "pre_mcp_call", REVA_FORWARD_TRACEPARENT="false"), mcp_rest())
     check("REVA_FORWARD_TRACEPARENT=false keeps the traceparent back", "traceparent" not in out["extra_headers"])
     rtg = FakeRTG(DENY)
@@ -468,7 +681,7 @@ async def first_call_and_later_hops():
     check("the first call sends the thread id, as threadId, session.id and a header",
           block["threadId"] == "A" == block["session"]["id"] == rtg.evals[-1].headers["x-reva-thread-id"])
     check("and speaks as the user", block["transmission"]["role"] == "user")
-    await call(hook(rtg), llm({"X-Reva-Session-Id": "B", "X-Transaction-Token": "txn-prior", "traceparent": TP},
+    await call(hook(rtg), llm({"X-Reva-Session-Id": "B", "Txn-Token": "txn-prior", "traceparent": TP},
                               call_id="later"))
     block = rtg.a2a()
     check("a later hop sends no thread id, whatever it carries",
@@ -520,7 +733,7 @@ async def context_variables():
     check("A tool without arguments sends none",
           await sent({**mcp_tool(), "mcp_arguments": {}}, "call_mcp_tool", "pre_mcp_call") is None)
 
-    # Kong parity: params rest + _meta + arguments; arguments win a name clash.
+    # params rest + _meta + arguments; arguments win a name clash.
     mcp_jsonrpc = request({
         "jsonrpc": "2.0", "id": 7, "method": "tools/call",
         "params": {
@@ -685,7 +898,7 @@ def answer_text():
 
 
 async def main():
-    for section in (evaluation_request, identity, decisions, routes, summarize, first_call_and_later_hops,
+    for section in (evaluation_request, identity, acting_agent, decisions, routes, summarize, first_call_and_later_hops,
                     context_variables, a2a_requests):
         await section()
     answer_text()

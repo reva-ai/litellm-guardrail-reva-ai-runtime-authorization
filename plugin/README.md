@@ -33,10 +33,16 @@ Before a call is sent upstream:
    (default `Authorization`). The signature is not verified here; whatever
    authenticates callers in front of the guardrail is assumed to have done that.
    On the first call of a turn that user is the caller, sent as `subject` and
-   `principal`, and `transmission.role` is `user`. A later hop carries
-   `X-Transaction-Token` (or `X-REVA-TOKEN`); it sends no subject or principal,
-   because Reva takes the agent and the user from the token, and its role is
-   `agent`. A call with no user JWT and no transaction token is refused with
+   `principal`, and `transmission.role` is `user`. If the same JWT names an
+   agent acting for the user, at `REVA_ACTOR_CLAIM` (default `act.sub`), the call
+   is the agent's: the agent is the `subject` (type `Agent`), the user is still
+   the `principal`, and `transmission.role` is `agent`. See
+   [The agent acting for the user](#the-agent-acting-for-the-user). A later hop
+   carries `Txn-Token` (fallback: `X-Transaction-Token`, then `X-Reva-Token` /
+   `X-REVA-TOKEN`); it sends no subject or principal, because Reva takes the
+   agent and the user from the token, and its role is `agent`. The agent is the
+   service the token was issued for, so a service must send the token it
+   received. A call with no user JWT and no transaction token is refused with
    `401`.
 
 3. **Correlate the turn.** The inbound `traceparent` is reused, or created when
@@ -51,7 +57,7 @@ Before a call is sent upstream:
    ```
    X-API-Token: Bearer <REVA_AUTH_TOKEN>      the gateway credential
    Authorization: Bearer <user JWT>           first call of a turn
-   X-Transaction-Token: <prior hop's token>   later hops
+   Txn-Token: <prior hop's token>   later hops
    X-Reva-Token-Request: transaction
    X-Reva-Thread-Id: <thread id>              first call of a turn
    traceparent, x-ms-correlation-id
@@ -65,17 +71,27 @@ Before a call is sent upstream:
                   "context": {"priority": "high"} } }
    ```
 
-   An allow returns a transaction token.
+   On a first call whose JWT names an agent acting for the user, `subject` is
+   `{"type": "Agent", "id": "<agent>"}`, `principal` is still the user, and
+   `transmission.role` is `agent`. An allow returns a transaction token.
 
 5. **Enforce.** An allow lets the call go upstream. A deny refuses it with
    `REVA_DENY_STATUS` (default `403`), `REVA_DENY_MESSAGE` and the policy's
    reason, unless `REVA_MONITOR_MODE` is on, in which case the would-be denial
-   is logged and the call goes ahead. If Reva gives no decision the call is
-   refused, unless `REVA_FAIL_OPEN` is on.
+   is logged and the call goes ahead. A wait-mode `ask` (Reva `decision: false`
+   with an `approvable` obligation that carries `hitl.approval_token`) keeps
+   that denial body and adds `approval_required`, `approval_token`, `token_id`,
+   `expires_at`, `action` and `resource`, and sets response headers
+   `X-Reva-Approval-Token` and `X-Reva-Approval-Message`, so the caller can get
+   a person's approval and retry the same request with that header. An
+   obligation without a token is treated as a plain deny. If Reva gives no
+   decision the call is refused, unless `REVA_FAIL_OPEN` is on.
 
-6. **Pass the token on.** An MCP server receives the returned token as
-   `X-Transaction-Token` and `X-REVA-TOKEN`, with the `traceparent`, so it can
-   present them on its own calls through the gateway.
+6. **Pass the token on.** An MCP server receives the returned token, issued for
+   it, as `Txn-Token` and `X-REVA-TOKEN`, with the `traceparent`, so it can
+   present them on its own calls through the gateway. Model and A2A downstreams
+   do not receive it; see [Passing headers on](#passing-headers-on). The
+   guardrail adds no token to a response.
 
 7. **Report the turn.** The first request seen for a trace id is the first call
    of its turn. When that call completes, the guardrail POSTs
@@ -87,27 +103,90 @@ Before a call is sent upstream:
 ## What your application must forward
 
 The guardrail joins the hops of one turn only if every service in the chain
-passes on what it received. Each agent must send these headers, spelled as
+sends what it received. Each agent must send these headers, spelled as
 shown, on every call it makes through the proxy: to a model, to an MCP server
 and to another agent.
 
 | Header | Send it | What it does |
 |---|---|---|
-| the user's JWT, in the header `REVA_USER_JWT_HEADER` names (default `Authorization: Bearer <JWT>`) | on the first call of a turn | Names the user, through `REVA_JWT_USER_CLAIM`. Forward the end user's token unchanged. A call with neither this nor a transaction token is refused with `401`. |
+| the user's JWT, in the header `REVA_USER_JWT_HEADER` names (default `Authorization: Bearer <JWT>`) | on the first call of a turn | Names the user, through `REVA_JWT_USER_CLAIM`, and the agent acting for them when it carries one, through `REVA_ACTOR_CLAIM`. Forward the end user's token unchanged. A call with neither this nor a transaction token is refused with `401`. |
 | `traceparent` | on every call | The W3C trace context. Its trace id makes separate calls one turn. The first service starts one per user message; every later call forwards it unchanged. If it is missing, the guardrail creates one and Reva cannot link the call to its turn. |
-| `X-Transaction-Token` | on every call after the first | Issued by Reva on an allow and added by the guardrail to the request sent to an MCP server. Forward it exactly as received. Its presence marks a later hop. |
+| `Txn-Token` | on every call after the first | Issued by Reva on an allow and added by the guardrail to the request sent to an MCP server. Send the token you received on the request you are handling, exactly as received, on every call you make while handling it, however many calls that is (see [Which token to send](#which-token-to-send)). Its presence marks a later hop. |
+| `X-Reva-Approval-Token` | when retrying a wait-mode ask | Compact approval token from a prior ask refusal (also returned as this response header, and as `approval_token` in the body). The guardrail forwards it to Reva Trust Guardian and does not pass it upstream. A token is reusable until it expires. |
+| `X-Reva-Approval-Message` | (response only) | Obligation ask reason (`ask_details`) on a wait-mode deny, alongside body `ask_reason`. Not sent on the retry. |
 | the thread id, at the place `REVA_SESSION_KEY` names (default: header `X-Reva-Session-Id`) | on the first call of a turn only | Groups the turns of one chat. Later hops do not need it. |
 
-A call with no `X-Transaction-Token` is the first call of a turn: the user comes
-from the JWT, and the thread id is read. A call that carries one is a later hop:
-Reva takes the agent and the user from the token, and no thread id is needed. An
-agent that drops the token therefore makes its next call look like a new first
-call by the user.
+A call with no `Txn-Token` is the first call of a turn: the user, and the agent
+acting for them when the JWT names one, come from the JWT, and the thread id is
+read. A call that carries one is a later hop: Reva takes the agent and the user
+from the token, and no thread id is needed. An agent that drops the token
+therefore makes its next call look like a new first call.
+
+### Which token to send
+
+A service sends the transaction token that arrived on the request it is
+handling, and it sends that same token on every call it makes while handling
+that request: a model call, a tool call, a call to another agent, in any order
+and in any number. For example, agent A receives token A, then calls a model, an
+MCP tool and agent B through the proxy:
+
+```
+agent A  ->  model      Txn-Token: <token A>    (from the request A received)
+agent A  ->  MCP tool   Txn-Token: <token A>    (the same token again)
+agent A  ->  agent B    Txn-Token: <token A>    (the same token again)
+```
+
+The guardrail adds no token to a response, so an agent has only the one it
+received. Don't look for a new one to send on the next call.
+
+The MCP server receives its own token from the guardrail, so it sends that one
+on its own calls. Agent B does not: LiteLLM gives a guardrail no way to add a
+header to an agent call, so B receives token A, issued for agent A, when
+`extra_headers` passes `Txn-Token` on. Reva takes the calling agent from the
+token, so the calls B makes with it are recorded as agent A's, not B's. See
+[Passing headers on](#passing-headers-on).
 
 The transaction token is short-lived; Reva sets the lifetime for your
-deployment. A service that waits too long between receiving a request and making
-its next call finds it expired, and Reva refuses the call. The response carries
+deployment. A service sends the same token on every call it makes while handling
+a request, so the lifetime has to cover that whole time, not each call. A service
+that takes too long between receiving a request and making a call finds the
+token expired, and Reva refuses the call. The response carries
 `authorization service unavailable` and the proxy log shows the reason.
+
+## The agent acting for the user
+
+When an agent calls for a user, one token can name both: the user in `sub` and
+the agent in `act` (OAuth token exchange, RFC 8693). On the first call of a turn
+the guardrail reads the agent from the same JWT it reads the user from:
+
+1. The value at `REVA_ACTOR_CLAIM` (default `act.sub`, a dotted path). `act` is
+   the current actor; when `act` is nested, the outermost one is used, and the
+   ones inside it are prior actors. An `act` that is not an object, or that has
+   no `sub`, names no agent.
+2. Otherwise, when `REVA_ACTOR_CLIENT_CLAIM` is set (it is unset by default; for
+   example `azp` or `client_id`), its value, unless it equals the user.
+3. Otherwise no agent.
+
+When the token names an agent, the call is evaluated as that agent's: `subject`
+is the agent (type `Agent`), `principal` is the user, and `transmission.role` is
+`agent`. A token with `"sub": "cust-1001"` and `"act": { "sub": "billing-agent" }`
+is evaluated as the agent `billing-agent` acting for the user `cust-1001`, so a
+Reva policy can treat a customer and that customer's agent differently. A token
+that names no agent is evaluated as the user's own: the user is both subject and
+principal, and the role is `user`. This applies to every call the guardrail
+evaluates: a model call, an MCP tool call and an A2A agent call.
+
+Set `REVA_ACTOR_CLIENT_CLAIM` only on a route whose callers are all agents: a
+person's own app has an OAuth client too, and every call from it would be taken
+for an agent's.
+
+The guardrail reads the agent from the token and nowhere else, so nothing in the
+request can name one: not an MCP tool's `arguments` or `_meta`, not A2A metadata,
+not the metadata or settings of a model call. It does not verify who the agent
+is: your sign-in does when it issues the token, before the request reaches the
+guardrail. Register the agent in Reva under the id the token carries, so a Reva
+policy can match it. Only a first call is read this way; on a later hop Reva
+takes the agent from the transaction token, and an `act` in the JWT is not read.
 
 ## A2A requests
 
@@ -204,6 +283,8 @@ Environment variables. `REVA_AUTH_TOKEN` is the only required one.
 |---|---|---|
 | `REVA_USER_JWT_HEADER` | `Authorization` | Request header carrying the user's JWT, with or without `Bearer`. Change it when `Authorization` holds a LiteLLM key rather than a JWT. |
 | `REVA_JWT_USER_CLAIM` | `sub` | JWT claim that identifies the user. Common values are `sub`, `preferred_username` and `cognito:username`. A dotted path is accepted. |
+| `REVA_ACTOR_CLAIM` | `act.sub` | JWT claim that names the agent acting for the user, as a dotted path. Default `act.sub`, the current actor in an OAuth token exchange token. When the token names an agent, the first call is evaluated as that agent acting for the user. See [The agent acting for the user](#the-agent-acting-for-the-user). |
+| `REVA_ACTOR_CLIENT_CLAIM` | unset | JWT claim holding the OAuth client, such as `azp` or `client_id`, used to name the agent when the token has no `act`, unless it equals the user. Leave it unset unless every caller on the route is an agent: a person's own app has a client too. |
 
 **Payload**
 
@@ -240,8 +321,8 @@ LiteLLM 1.88.0.
 
 | Call | What the downstream receives | Setting |
 |---|---|---|
-| MCP tool | the token Reva returned for this call, as `X-Transaction-Token` and `X-REVA-TOKEN`, and the `traceparent` | none: the guardrail adds them |
-| Model call | the caller's own `x-*` headers, including an `X-Transaction-Token` the caller sent | LiteLLM's `forward_client_headers_to_llm_api` |
+| MCP tool | the token Reva returned for this call, as `Txn-Token` and `X-REVA-TOKEN`, and the `traceparent` | none: the guardrail adds them |
+| Model call | the caller's own `x-*` headers, including an `Txn-Token` the caller sent | LiteLLM's `forward_client_headers_to_llm_api` |
 | A2A agent | the caller's headers that the agent's `extra_headers` names | `extra_headers` on the agent |
 
 Nothing here is on by default for model calls and A2A agents: unless the
@@ -279,21 +360,28 @@ them from the request it received:
 ```yaml
 agent_list:
   - agent_name: ticketing-agent
-    extra_headers: ["X-Transaction-Token", "traceparent"]
+    extra_headers: ["Txn-Token", "traceparent"]
 ```
 
 **What is forwarded is what the caller sent.** On the model and A2A routes the
-header is the caller's own, so a prior hop's `X-Transaction-Token` reaches the
+header is the caller's own, so a prior hop's `Txn-Token` reaches the
 downstream unchanged. The token Reva returns for the call is not added to
 either: LiteLLM gives a guardrail no way to add a header to an agent call, and
 the guardrail does not add one to a model call. Only MCP servers receive the
 returned token.
 
-## Where LiteLLM differs from Kong
+So an agent behind LiteLLM on the A2A route receives the token of the agent that
+called it, issued for that caller, and no token of its own. Reva records the
+calls it makes with that token as the caller's. See
+[Which token to send](#which-token-to-send).
+
+## LiteLLM-specific behavior
 
 - **Only MCP servers receive the token Reva returns for the call.** Model and
   A2A downstreams receive what the caller sent, if the settings in
-  [Passing headers on](#passing-headers-on) are on.
+  [Passing headers on](#passing-headers-on) are on. An agent behind LiteLLM
+  therefore sends its caller's token, and Reva records its calls as the
+  caller's.
 - **A model call's `metadata` is opt-in**, key by key, for the reason above.
 - **MCP `_meta` and other params** are read from the inbound JSON-RPC body
   (streamable `/mcp`) or remembered from the first `/mcp-rest/tools/call`

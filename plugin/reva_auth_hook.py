@@ -2,8 +2,7 @@
 
 A LiteLLM ``CustomGuardrail``. Before a model, MCP tool or A2A agent call is
 sent upstream it is evaluated by Reva Trust Guardian (RTG), and it goes ahead
-only when policy allows it. This is the LiteLLM counterpart of the Kong AI
-Gateway policy ``reva-ai-runtime-authorization`` and speaks the same contract:
+only when policy allows it. Speaks the Reva AI runtime-authorization contract:
 
 pre-call
     Classify the call, then POST ``/pdp/ai/access/ai/evaluation`` on
@@ -11,10 +10,15 @@ pre-call
     fields under ``rtg/a2a``) and ``X-Reva-Token-Request: transaction``, so an
     allow mints a transaction token. ``X-API-Token`` is the gateway credential
     and ``Authorization`` the caller's user JWT. A prior hop's token arrives as
-    ``X-Transaction-Token`` (or ``X-REVA-TOKEN``) and is passed on to RTG; the
+    ``Txn-Token`` (or ``X-REVA-TOKEN``) and is passed on to RTG; the
     body then carries no subject or principal, because RTG takes them from
-    that token. An entry hop sends the user from the JWT and speaks as the
-    user (``transmission.role`` is ``user``); later hops speak as the agent.
+    that token. A wait-mode approval token arrives as ``X-Reva-Approval-Token``
+    and is forwarded to RTG only (never upstream). An entry hop sends the user
+    from the JWT and speaks as the user (``transmission.role`` is ``user``).
+    When that JWT also names an agent acting for the user (``REVA_ACTOR_CLAIM``,
+    default ``act.sub``), the entry hop is the agent's: the agent is the subject,
+    the user the principal, and the role is ``agent``. Later hops speak as the
+    agent.
 
 completion
     Only the entry hop of a trace (the first request seen with that W3C
@@ -49,7 +53,7 @@ import httpx
 from fastapi import HTTPException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 RTG_EVAL_PATH = "/pdp/ai/access/ai/evaluation"
 RTG_SUMMARIZE_PATH = "/pdp/ai/access/ai/trace/summarize"
@@ -75,6 +79,42 @@ _JWT_RE = re.compile(r"^[^.\s]+\.[^.\s]+\.[^.\s]+$")
 # A session id is sent to RTG as a header. A control character there makes
 # httpx refuse the request, which would fail every call of that chat.
 _SESSION_RE = re.compile(r"^[\x21-\x7e]{1,256}$")
+APPROVAL_TOKEN_HEADER = "X-Reva-Approval-Token"
+
+
+def _approval_from_decision(decoded: Any) -> dict[str, Any] | None:
+    """First wait-mode approval token on an obligation, if any."""
+    if not isinstance(decoded, dict):
+        return None
+    context = decoded.get("context")
+    obligations = context.get("obligations") if isinstance(context, dict) else None
+    if not isinstance(obligations, list):
+        return None
+    for obligation in obligations:
+        if not isinstance(obligation, dict) or obligation.get("approvable") is not True:
+            continue
+        hitl = obligation.get("hitl")
+        if not isinstance(hitl, dict):
+            continue
+        token = hitl.get("approval_token")
+        if not isinstance(token, str) or not token:
+            continue
+        ask = obligation.get("ask_details")
+        if isinstance(ask, str) and ask.strip():
+            reason = ask.strip()
+        elif isinstance(ask, dict) and isinstance(ask.get("reason"), str) and ask["reason"].strip():
+            reason = ask["reason"].strip()
+        else:
+            reason = obligation.get("id") if isinstance(obligation.get("id"), str) else None
+        out: dict[str, Any] = {
+            "approval_token": token,
+            "token_id": hitl.get("token_id"),
+            "expires_at": hitl.get("expires_at"),
+        }
+        if reason:
+            out["reason"] = reason
+        return out
+    return None
 
 
 class _Log:
@@ -470,8 +510,8 @@ def _a2a_context(request_meta: Any, msg: dict) -> tuple[dict | None, list[str]]:
 def _mcp_context(params: Any) -> tuple[dict | None, list[str]]:
     """params: the tools/call params. The tool name is already the resource id.
 
-    Same sources as Kong: everything in params except ``name``, then ``_meta``,
-    then ``arguments`` (later wins a name clash)."""
+    Sources: everything in params except ``name``, then ``_meta``, then
+    ``arguments`` (later wins a name clash)."""
     if not isinstance(params, dict):
         return None, []
     rest = {k: v for k, v in params.items() if k not in ("name", "arguments", "_meta")}
@@ -797,6 +837,8 @@ class RevaAuthHook(CustomGuardrail):
         self.deny_message = os.getenv("REVA_DENY_MESSAGE") or "Blocked by Reva"
         self.user_jwt_header = os.getenv("REVA_USER_JWT_HEADER") or "Authorization"
         self.jwt_user_claim = os.getenv("REVA_JWT_USER_CLAIM") or "sub"
+        self.actor_claim = os.getenv("REVA_ACTOR_CLAIM") or "act.sub"
+        self.actor_client_claim = os.getenv("REVA_ACTOR_CLIENT_CLAIM") or None
         self.prompt_key = os.getenv("REVA_PROMPT_KEY") or "content"
         self.session_key = os.getenv("REVA_SESSION_KEY") or "X-Reva-Session-Id"
         self.llm_metadata_keys = frozenset(
@@ -829,6 +871,29 @@ class RevaAuthHook(CustomGuardrail):
         if not user:
             return None, None, f"jwt claim '{self.jwt_user_claim}' is empty"
         return user, token, ""
+
+    def _agent(self, user_jwt: str | None, user: str | None) -> str | None:
+        """The agent acting for the user on a first call, as the user's JWT
+        names it, or None when it names none (the call is then the user's own).
+        The agent is the value at ``REVA_ACTOR_CLAIM`` (default ``act.sub``).
+        RFC 8693 puts the current actor outermost and prior actors nested inside
+        it, so the dotted path reads the current one. With no ``act``,
+        ``REVA_ACTOR_CLIENT_CLAIM`` (for example ``azp``), when set, names the
+        agent, unless the client is the user. Set it only on routes whose
+        callers are all agents: a person's own app has a client too. Only the
+        token is read, so nothing the caller writes in the request body can
+        name an agent."""
+        payload = _jwt_payload(user_jwt or "")
+        if payload is None:
+            return None
+        agent = _claim(payload, self.actor_claim)
+        if agent:
+            return agent
+        if self.actor_client_claim:
+            agent = _claim(payload, self.actor_client_claim)
+            if agent and agent != user:
+                return agent
+        return None
 
     def _session_id(self, headers: dict[str, str], body: dict) -> str | None:
         """The chat this call belongs to: ``REVA_SESSION_KEY`` and nowhere else.
@@ -884,21 +949,47 @@ class RevaAuthHook(CustomGuardrail):
         reason = (context.get("reason") if isinstance(context, dict) else None) or decoded.get("error")
         return None, f"RTG returned HTTP {status}" + (f": {reason}" if reason else ""), decoded, status
 
-    def _refuse(self, status: int, reason: str) -> HTTPException:
-        return HTTPException(status_code=status, detail={"message": self.deny_message, "reason": reason})
+    def _refuse(self, status: int, reason: str, *,
+                approval: dict[str, Any] | None = None,
+                action: str | None = None,
+                resource: str | None = None) -> HTTPException:
+        detail: dict[str, Any] = {"message": self.deny_message, "reason": reason}
+        headers: dict[str, str] | None = None
+        if approval:
+            detail["approval_required"] = True
+            detail["approval_token"] = approval["approval_token"]
+            if approval.get("token_id") is not None:
+                detail["token_id"] = approval["token_id"]
+            if approval.get("expires_at") is not None:
+                detail["expires_at"] = approval["expires_at"]
+            if action:
+                detail["action"] = action
+            if resource:
+                detail["resource"] = resource
+            if approval.get("reason"):
+                detail["ask_reason"] = approval["reason"]
+            # Always set both approval headers on a wait-mode deny.
+            headers = {
+                APPROVAL_TOKEN_HEADER: approval["approval_token"],
+                "X-Reva-Approval-Message": str(approval.get("reason") or ""),
+            }
+        return HTTPException(status_code=status, detail=detail, headers=headers)
 
     async def _authorize(self, call: _Call, headers: dict[str, str], body: dict,
                          request_id: str | None) -> tuple[dict[str, str], _Entry | None]:
         """Evaluate one call. Returns the headers the upstream should receive
         (transaction token, traceparent) and, for the entry hop of a trace, the
         entry to summarize once the call completes. Raises the refusal."""
-        prior_txn = (_strip_bearer(headers.get("x-transaction-token"))
+        prior_txn = (_strip_bearer(headers.get("txn-token") or headers.get("x-transaction-token"))
                      or _strip_bearer(headers.get("x-reva-token")))
         user, user_jwt, user_err = self._user(headers)
         # A nested hop is identified by its transaction token: RTG takes the
         # subject and principal from it. Only an entry hop needs the user.
         if not user and not prior_txn:
             raise self._refuse(401, user_err or "missing user identity")
+        # The first call of a turn is the user's own, unless the same JWT names
+        # an agent acting for the user: then it is that agent's call.
+        agent = None if prior_txn else self._agent(user_jwt, user)
 
         traceparent = headers.get("traceparent") or ""
         trace_id = _trace_id_of(traceparent)
@@ -916,17 +1007,20 @@ class RevaAuthHook(CustomGuardrail):
             resource["endpoint"] = call.endpoint
         # transmission.role is the speaker Reva records for the turn. Earlier
         # user requests are recalled only from hops with role "user", so the
-        # first call (the end user's utterance) is "user"; later hops are the
-        # agent speaking.
+        # first call (the end user's utterance) is "user"; later hops, and a
+        # first call made by an agent, are the agent speaking: its request is
+        # not the user's utterance.
         a2a: dict[str, Any] = {
             "action": {"name": call.action},
             "resource": resource,
             "transmission": {"promptKey": self.prompt_key,
-                             "role": "agent" if prior_txn else "user", "content": prompt},
+                             "role": "agent" if prior_txn or agent else "user", "content": prompt},
         }
         if not prior_txn:
-            a2a["subject"] = {"type": "User", "id": user}
+            a2a["subject"] = {"type": "Agent", "id": agent} if agent else {"type": "User", "id": user}
             a2a["principal"] = {"type": "User", "id": user}
+            if agent:
+                log.info("first call by agent %s acting for %s", agent, user)
         # The thread is recorded on the first call of a turn only. A later hop
         # carries the prior transaction token and Reva joins it to the thread
         # through the trace id, so sending the id again could only split the
@@ -959,9 +1053,13 @@ class RevaAuthHook(CustomGuardrail):
         if user_jwt:
             rtg_headers["Authorization"] = f"Bearer {user_jwt}"
         if prior_txn:
-            rtg_headers["X-Transaction-Token"] = prior_txn
+            rtg_headers["Txn-Token"] = prior_txn
         if thread_id:
             rtg_headers["X-Reva-Thread-Id"] = thread_id
+        # Wait-mode retry: forward the caller-held approval token to RTG only.
+        approval_in = headers.get("x-reva-approval-token") or ""
+        if isinstance(approval_in, str) and approval_in.strip():
+            rtg_headers[APPROVAL_TOKEN_HEADER] = approval_in.strip()
 
         if self.debug:
             log.info("evaluating %s %s payload=%s", call.action, call.res_id, json.dumps(payload))
@@ -991,12 +1089,17 @@ class RevaAuthHook(CustomGuardrail):
                           or decoded.get("reason") or "authorization denied by policy")
                 if not self.monitor_mode:
                     # The claim is left to expire: a denied turn is not summarized.
-                    raise self._refuse(self.deny_status, str(reason))
+                    # Wait-mode ask: surface the approval token so the caller can
+                    # get a person's approval and retry with X-Reva-Approval-Token.
+                    raise self._refuse(
+                        self.deny_status, str(reason),
+                        approval=_approval_from_decision(decoded),
+                        action=call.action, resource=call.res_id)
                 log.warning("MONITOR would deny %s %s for %s: %s (proxying anyway)",
                             call.action, call.res_id, user or "the token's subject", reason)
             token = decoded.get("token")
             if isinstance(token, str) and token:
-                upstream["X-Transaction-Token"] = token
+                upstream["Txn-Token"] = token
                 upstream["X-REVA-TOKEN"] = token
             elif allowed:
                 log.warning("allow returned no transaction token for %s %s", call.action, call.res_id)
