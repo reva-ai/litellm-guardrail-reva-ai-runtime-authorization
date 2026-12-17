@@ -15,7 +15,7 @@ model_list:
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
 
-# An MCP server behind the proxy. The guardrail adds X-Transaction-Token,
+# An MCP server behind the proxy. The guardrail adds Txn-Token,
 # X-REVA-TOKEN and traceparent to the request sent to it; nothing needs to be
 # listed here for that. Server names may not contain "-".
 mcp_servers:
@@ -25,7 +25,7 @@ mcp_servers:
 
 # An A2A agent behind the proxy. LiteLLM builds an agent's outbound headers
 # from the inbound request only: list the headers to pass on here, such as
-# "X-Transaction-Token" (the caller's own, not the one Reva returns). To read
+# "Txn-Token" (the caller's own, not the one Reva returns). To read
 # the chat's thread id from the A2A message, set
 # REVA_SESSION_KEY=params.message.contextId in the proxy's environment.
 agent_list:
@@ -41,7 +41,7 @@ agent_list:
       defaultOutputModes: ["text"]
       skills: []
 
-# To forward the caller's x-* headers (an X-Transaction-Token it sent) on model
+# To forward the caller's x-* headers (an Txn-Token it sent) on model
 # calls, set general_settings.forward_client_headers_to_llm_api: true, or list
 # model groups under litellm_settings.model_group_settings. See
 # plugin/README.md, "Passing headers on".

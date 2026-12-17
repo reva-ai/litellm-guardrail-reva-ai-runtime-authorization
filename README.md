@@ -4,9 +4,9 @@ Authorizes agent, MCP, A2A and LLM traffic passing through the LiteLLM proxy by
 evaluating every call against [Reva Trust Guardian](https://reva.ai), Reva's
 policy decision point. A call is sent upstream only when policy allows it.
 
-It is the LiteLLM counterpart of the Kong AI Gateway policy
-`reva-ai-runtime-authorization` and speaks the same contract, so one Reva tenant
-and one set of policies serve both gateways.
+It speaks the Reva AI runtime-authorization contract
+(`reva-ai-runtime-authorization`), so one Reva tenant and one set of policies
+serve this gateway.
 
 Unlike request-level filtering, it evaluates the **delegation chain**: the hops
 of one agent turn are correlated on a shared `traceparent` and the turns of one
@@ -44,7 +44,9 @@ refused.
 The user comes from a JWT. By default it is read from `Authorization`, which
 suits a proxy that authenticates callers with JWTs. If your callers present a
 LiteLLM key there, send the user's JWT in another header and name it in
-`REVA_USER_JWT_HEADER`.
+`REVA_USER_JWT_HEADER`. If the same JWT names an agent acting for the user, at
+`act.sub` by default, the call is evaluated as that agent's, with the user as the
+principal; see [The agent acting for the user](plugin/README.md#the-agent-acting-for-the-user).
 
 ## Verify
 
