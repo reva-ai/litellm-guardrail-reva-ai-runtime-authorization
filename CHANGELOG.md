@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.1
+
+- Sends `X-Principal-Claim` to Reva with the user's JWT, naming the claim
+  `REVA_JWT_USER_CLAIM` selects (`sub` by default, sent too). Reva reads the user
+  from the JWT by that claim and stores that user in the transaction token that
+  later hops carry, so with a claim such as `oid` the nested hops see the same
+  user as the first call. Before, Reva read `sub` whatever the setting was,
+  because the body's principal is not used. Reva is strict: a token that lacks
+  the claim, or holds it as something other than a plain string, is refused as
+  `principal_claim_missing`. A dotted path is not supported by Reva. A call with
+  no user JWT sends no header.
+
 ## 2.2.0
 
 - Names the agent acting for the user on the first call of a turn. When the

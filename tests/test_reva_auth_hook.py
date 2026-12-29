@@ -169,6 +169,8 @@ async def evaluation_request():
     check("REVA_HOST defaults to api.reva.ai", hook(FakeRTG(), REVA_HOST=None).base_url == "https://api.reva.ai")
     check("X-API-Token is the gateway credential", req.headers["x-api-token"] == "Bearer tok-secret")
     check("Authorization is the user's JWT", req.headers["authorization"] == f"Bearer {ALICE}")
+    check("X-Principal-Claim names the claim that holds the user, `sub` by default",
+          req.headers["x-principal-claim"] == "sub")
     check("a transaction token is requested", req.headers["x-reva-token-request"] == "transaction")
     check("the inbound traceparent and request id are passed on",
           req.headers["traceparent"] == TP and req.headers["x-ms-correlation-id"] == "req-9")
@@ -266,6 +268,7 @@ async def identity():
     check("a JWT without the user claim is a 401", st == 401 and d["reason"] == "jwt claim 'sub' is empty")
     await call(hook(rtg, REVA_JWT_USER_CLAIM="realm_access.user"), llm())
     check("REVA_JWT_USER_CLAIM may be a dotted path", rtg.a2a()["subject"]["id"] == "alice-kc")
+    check("  and X-Principal-Claim carries that name", rtg.evals[-1].headers["x-principal-claim"] == "realm_access.user")
     fresh()
     await call(hook(rtg, REVA_USER_JWT_HEADER="X-User-Token"), llm({"X-User-Token": ALICE}, user="sk-litellm-key"))
     check("REVA_USER_JWT_HEADER reads the JWT from another header",
@@ -282,6 +285,7 @@ async def identity():
     check("X-REVA-TOKEN is accepted too", rtg.evals[-1].headers["txn-token"] == "txn-alias")
     st, _ = await call(hook(rtg), llm({"Txn-Token": "txn-prior"}, user="sk-litellm-key"))
     check("and needs no user JWT", st == 200 and "authorization" not in rtg.evals[-1].headers)
+    check("  and sends no X-Principal-Claim", "x-principal-claim" not in rtg.evals[-1].headers)
 
 
 async def acting_agent():
