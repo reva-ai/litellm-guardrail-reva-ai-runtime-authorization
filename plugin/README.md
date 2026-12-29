@@ -282,7 +282,7 @@ Environment variables. `REVA_AUTH_TOKEN` is the only required one.
 | Variable | Default | Description |
 |---|---|---|
 | `REVA_USER_JWT_HEADER` | `Authorization` | Request header carrying the user's JWT, with or without `Bearer`. Change it when `Authorization` holds a LiteLLM key rather than a JWT. |
-| `REVA_JWT_USER_CLAIM` | `sub` | JWT claim that identifies the user. Common values are `sub`, `preferred_username` and `cognito:username`. A dotted path is accepted. |
+| `REVA_JWT_USER_CLAIM` | `sub` | JWT claim that identifies the user. Common values are `sub`, `preferred_username` and `cognito:username`. A dotted path is accepted by this plugin. Its name is also sent to Reva as `X-Principal-Claim` with the user's JWT, so Reva reads the same claim and stores that user in the transaction token that later hops carry. Reva is strict: a claim missing from the token, or not a plain string, is refused as `principal_claim_missing`, and Reva does not support a dotted path, so use a plain claim name. |
 | `REVA_ACTOR_CLAIM` | `act.sub` | JWT claim that names the agent acting for the user, as a dotted path. Default `act.sub`, the current actor in an OAuth token exchange token. When the token names an agent, the first call is evaluated as that agent acting for the user. See [The agent acting for the user](#the-agent-acting-for-the-user). |
 | `REVA_ACTOR_CLIENT_CLAIM` | unset | JWT claim holding the OAuth client, such as `azp` or `client_id`, used to name the agent when the token has no `act`, unless it equals the user. Leave it unset unless every caller on the route is an agent: a person's own app has a client too. |
 

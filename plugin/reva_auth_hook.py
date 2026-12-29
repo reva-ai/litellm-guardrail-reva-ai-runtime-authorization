@@ -53,7 +53,7 @@ import httpx
 from fastapi import HTTPException
 from litellm.integrations.custom_guardrail import CustomGuardrail
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 
 RTG_EVAL_PATH = "/pdp/ai/access/ai/evaluation"
 RTG_SUMMARIZE_PATH = "/pdp/ai/access/ai/trace/summarize"
@@ -1052,6 +1052,10 @@ class RevaAuthHook(CustomGuardrail):
         }
         if user_jwt:
             rtg_headers["Authorization"] = f"Bearer {user_jwt}"
+            # Reva reads the user from this JWT itself, by the claim named here, and stores
+            # that user in the transaction token the later hops carry. Without the header it
+            # reads `sub`. Sent whatever the claim is, `sub` included.
+            rtg_headers["X-Principal-Claim"] = self.jwt_user_claim
         if prior_txn:
             rtg_headers["Txn-Token"] = prior_txn
         if thread_id:
